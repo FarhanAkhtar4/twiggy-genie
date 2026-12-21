@@ -92,10 +92,12 @@ def test_allergen_matrix(user_allergens, dish_allergens, allowed):
 
 
 def test_parse_allergens():
+    # official v1 vocabulary is singular; legacy plurals normalize to it
     assert diet_svc.parse_allergens("Peanuts, tree nuts; dairy") == \
-        ["peanuts", "tree_nuts", "dairy"]
+        ["peanut", "tree_nut", "dairy"]
     assert diet_svc.parse_allergens(None) == []
     assert diet_svc.parse_allergens("gluten shellfish") == ["gluten", "shellfish"]
+    assert diet_svc.parse_allergens("peanut, soy") == ["peanut", "soy"]
 
 
 # ── ETA math ────────────────────────────────────────────────────────────────

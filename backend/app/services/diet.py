@@ -14,9 +14,13 @@ from __future__ import annotations
 from app.models import MenuItem
 
 DIETS = {"veg", "jain", "eggetarian", "nonveg"}
+# official twiggy_genie_v1 vocabulary (singular forms); legacy plurals map in
+# parse_allergens for robustness against free-form user input
 KNOWN_ALLERGENS = [
-    "peanuts", "tree_nuts", "dairy", "gluten", "soy", "shellfish", "egg", "sesame",
+    "dairy", "egg", "gluten", "peanut", "shellfish", "soy", "tree_nut",
 ]
+# accepted synonyms → normalized canonical token
+ALIAS = {"peanuts": "peanut", "tree_nuts": "tree_nut"}
 
 
 def dish_allowed_for_user(dish: MenuItem, *, diet: str, allergens: list[str]) -> bool:
@@ -59,21 +63,26 @@ def spice_ok(spice_level: int | None, *, min_spice: int | None = None,
 def parse_allergens(raw: str | None) -> list[str]:
     """Parse a user-supplied allergen string into known tokens (case/punct tolerant).
 
-    Splits on commas/semicolons/whitespace, then greedily rejoins adjacent
-    tokens that form a multi-word allergen ("tree nuts"), so "Peanuts, tree
-    nuts; dairy", "tree_nuts" and "gluten shellfish" all parse fully.
+    Splits on commas/semicolons/whitespace, greedily rejoins adjacent tokens
+    that form a multi-word allergen ("tree nut"), and normalizes legacy
+    plurals ("peanuts" → "peanut"). Unknown tokens are dropped (fail-closed
+    vocabulary: the official v1 set is dairy/egg/gluten/peanut/shellfish/
+    soy/tree_nut).
     """
     if not raw:
         return []
-    tokens = [t.strip().lower().replace("-", "_") for t in raw.replace(",", " ").replace(";", " ").split()]
+    tokens = [t.strip().lower().replace("-", "_")
+              for t in raw.replace(",", " ").replace(";", " ").split()]
+    joined_vocab = set(KNOWN_ALLERGENS) | {"tree_nuts", "peanuts"}  # legacy plurals accepted
     out: list[str] = []
     i = 0
     while i < len(tokens):
-        if i + 1 < len(tokens) and f"{tokens[i]}_{tokens[i + 1]}" in KNOWN_ALLERGENS:
-            out.append(f"{tokens[i]}_{tokens[i + 1]}")
+        joined = f"{tokens[i]}_{tokens[i + 1]}" if i + 1 < len(tokens) else ""
+        if joined in joined_vocab:
+            out.append(ALIAS.get(joined, joined))
             i += 2
-        elif tokens[i] in KNOWN_ALLERGENS:
-            out.append(tokens[i])
+        elif tokens[i] in joined_vocab:
+            out.append(ALIAS.get(tokens[i], tokens[i]))
             i += 1
         else:
             i += 1  # unknown token: dropped (fail-closed vocabulary)

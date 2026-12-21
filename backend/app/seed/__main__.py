@@ -1,26 +1,20 @@
-"""Seed CLI: `python -m app.seed generate|load|verify`.
+"""Seed CLI: `python -m app.seed load|verify|generate`.
 
-- generate : write restaurants.json / dishes.json / eval_intents.json
-- load     : sniff + upsert dataset into the DB (idempotent)
-- verify   : assert DB row counts and trap coverage against the dataset
+- load    : sniff (official wins over synthetic) + idempotent upsert
+- verify  : assert DB counts match the SNIFFED dataset files
+- generate: legacy synthetic generator (kept for reproducibility only)
 """
 
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 from sqlmodel import Session, select
 
 from app.core.db import engine
 from app.models import MenuItem, Restaurant
-from app.seed.generate_synthetic_data import (
-    CITY_CENTERS,
-    DATA_DIR,
-    RESTAURANTS_PER_CITY,
-    _matches_injection,
-    summarize,
-)
+from app.seed.generate_synthetic_data import DATA_DIR
+from app.seed.loader import sniff_files, _read_json
 
 
 def _load_db_counts(session: Session) -> dict:
@@ -43,21 +37,40 @@ def cmd_load() -> None:
 
 
 def cmd_verify() -> None:
+    files = sniff_files(DATA_DIR)
+    if "restaurants" not in files or "dishes" not in files:
+        raise SystemExit(f"VERIFY FAILED: sniffed files incomplete: {files}")
+
+    restaurants = _read_json(files["restaurants"])
+    dishes = _read_json(files["dishes"])
+    file_counts = {
+        "restaurants": len(restaurants),
+        "dishes": len(dishes),
+        "closed": sum(1 for r in restaurants if not r["is_open"]),
+    }
+
     with Session(engine) as session:
         db = _load_db_counts(session)
-    restaurants = json.loads((DATA_DIR / "restaurants.json").read_text())
-    dishes = json.loads((DATA_DIR / "dishes.json").read_text())
-    stats = summarize(restaurants, dishes)
+
     errors: list[str] = []
-    if db["restaurants"] != stats["restaurants"]:
-        errors.append(f"restaurant count mismatch: db={db['restaurants']} file={stats['restaurants']}")
-    if db["dishes"] != stats["dishes"]:
-        errors.append(f"dish count mismatch: db={db['dishes']} file={stats['dishes']}")
-    if db["closed"] != stats["closed_restaurants"]:
-        errors.append(f"closed count mismatch: db={db['closed']} file={stats['closed_restaurants']}")
+    for key, file_n in file_counts.items():
+        if db[key] != file_n:
+            errors.append(f"{key} count mismatch: db={db[key]} file={file_n}")
+
+    # id-set check: every dataset id present in the DB exactly once
+    with Session(engine) as session:
+        db_rest_ids = [r.dataset_id for r in session.exec(select(Restaurant)).all()]
+        db_dish_ids = [d.dataset_id for d in session.exec(select(MenuItem)).all()]
+    if set(db_rest_ids) != {r["id"] if "id" in r else r["dataset_id"]
+                            for r in restaurants}:
+        errors.append("restaurant id sets differ between DB and file")
+    if set(db_dish_ids) != {d["id"] if "id" in d else d["dataset_id"]
+                            for d in dishes}:
+        errors.append("dish id sets differ between DB and file")
+
     if errors:
         raise SystemExit("VERIFY FAILED:\n" + "\n".join(errors))
-    print("verify OK:", json.dumps(db))
+    print("verify OK:", json.dumps({**db, "source": str(files["restaurants"].parent)}))
 
 
 def main() -> None:
