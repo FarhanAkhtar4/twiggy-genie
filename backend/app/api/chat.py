@@ -96,10 +96,11 @@ def _history_to_prompt(history: list[dict]) -> str:
 
 
 async def llm_complete(system: str, prompt: str,
-                       retries: int = 3, backoff_s: float = 6.0) -> str:
+                       retries: int = 5, backoff_s: float = 15.0) -> str:
     """One LLM completion via the z-ai CLI (JSON output, content extracted).
 
-    Retries with linear backoff — the CLI is rate-limited (429) under load.
+    Retries with linear backoff — the CLI is rate-limited (429) under load;
+    the eval harness fires many calls, so the backoff is generous.
     """
     for attempt in range(retries):
         with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
