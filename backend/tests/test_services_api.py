@@ -21,12 +21,31 @@ from app.services import menu as menu_svc
 
 # ── fixtures ────────────────────────────────────────────────────────────────
 
-@pytest.fixture
-def api(session: Session):
-    fastapi_app.dependency_overrides[app.core.db.get_session] = lambda: session
+_ACTIVE_SESSION: list = []
+
+
+def _get_session_override():
+    """Dependency override that yields the current test's session."""
+    yield _ACTIVE_SESSION[0] if _ACTIVE_SESSION else None
+
+
+@pytest.fixture(scope="module")
+def api():
+    """One TestClient for the module: the MCP session manager inside the app
+    can only start once, so the client (and its lifespan) is shared."""
+    fastapi_app.dependency_overrides[app.core.db.get_session] = _get_session_override
     with TestClient(fastapi_app) as client:
         yield client
     fastapi_app.dependency_overrides.clear()
+
+
+@pytest.fixture(autouse=True)
+def _bind_session(session: Session):
+    """Point the shared TestClient at this test's transactional session."""
+    _ACTIVE_SESSION.clear()
+    _ACTIVE_SESSION.append(session)
+    yield
+    _ACTIVE_SESSION.clear()
 
 
 def make_user(session, **kw) -> models.User:
