@@ -1,0 +1,22 @@
+# Local PostgreSQL for `Twiggy Genie` (matches .env.example defaults).
+# Sandbox note: this environment has no Docker; CI/dev here runs an embedded
+# PostgreSQL 16 binary instead. docker-compose is the supported path on dev machines.
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: twiggy
+      POSTGRES_PASSWORD: twiggy
+      POSTGRES_DB: twiggy
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U twiggy -d twiggy"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:
