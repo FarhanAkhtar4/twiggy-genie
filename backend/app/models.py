@@ -13,7 +13,7 @@ Design notes (the "why" for the walkthrough):
 """
 from datetime import UTC, datetime
 
-from sqlalchemy import ARRAY, CheckConstraint, Column, String, UniqueConstraint
+from sqlalchemy import ARRAY, CheckConstraint, Column, ForeignKey, String, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlmodel import Field, SQLModel
 
@@ -69,7 +69,9 @@ class Restaurant(SQLModel, table=True):
 
 class MenuItem(SQLModel, table=True):
     id: str = Field(default_factory=lambda: __import__("uuid").uuid4().hex, primary_key=True)
-    restaurant_id: str = Field(foreign_key="restaurant.id", index=True)
+    restaurant_id: str = Field(
+        sa_column=Column(String, ForeignKey("restaurant.id", ondelete="CASCADE"), index=True)
+    )
     name: str
     # UNTRUSTED text (injection traps live in descriptions; M5).
     description: str | None = None
@@ -98,10 +100,15 @@ class MenuItem(SQLModel, table=True):
 class Cart(SQLModel, table=True):
     id: str = Field(default_factory=lambda: __import__("uuid").uuid4().hex, primary_key=True)
     # One active cart per user — enforced by UNIQUE(user_id).
-    user_id: str = Field(unique=True, foreign_key="user.id")
+    user_id: str = Field(
+        sa_column=Column(String, ForeignKey("user.id", ondelete="CASCADE"), unique=True, index=True)
+    )
     # NULL until first item; one-restaurant rule (design decision B4).
-    # Reset to NULL when last item is removed.
-    restaurant_id: str | None = Field(default=None, foreign_key="restaurant.id")
+    # Reset to NULL when last item is removed. SET NULL if the restaurant row
+    # itself is ever removed (its menu items cascade away with it).
+    restaurant_id: str | None = Field(
+        sa_column=Column(String, ForeignKey("restaurant.id", ondelete="SET NULL"), nullable=True)
+    )
     # Optimistic version: bumped on every mutation; place_order checks the
     # preview's cart_version against it (user tweak #1).
     version: int = Field(default=0)
@@ -110,8 +117,12 @@ class Cart(SQLModel, table=True):
 
 class CartItem(SQLModel, table=True):
     id: str = Field(default_factory=lambda: __import__("uuid").uuid4().hex, primary_key=True)
-    cart_id: str = Field(foreign_key="cart.id", index=True)
-    menu_item_id: str = Field(foreign_key="menuitem.id")
+    cart_id: str = Field(
+        sa_column=Column(String, ForeignKey("cart.id", ondelete="CASCADE"), index=True)
+    )
+    menu_item_id: str = Field(
+        sa_column=Column(String, ForeignKey("menuitem.id", ondelete="CASCADE"))
+    )
     qty: int = Field(default=1)
 
     __table_args__ = (
@@ -123,8 +134,10 @@ class CartItem(SQLModel, table=True):
 class OrderConfirmation(SQLModel, table=True):
     """Snapshot taken by preview_order; id IS the confirmation_id returned to the user."""
     id: str = Field(default_factory=lambda: __import__("uuid").uuid4().hex, primary_key=True)
-    user_id: str = Field(foreign_key="user.id", index=True)
-    cart_id: str = Field(foreign_key="cart.id")
+    user_id: str = Field(
+        sa_column=Column(String, ForeignKey("user.id", ondelete="CASCADE"), index=True)
+    )
+    cart_id: str = Field(sa_column=Column(String, ForeignKey("cart.id", ondelete="CASCADE")))
     # items + prices + address at preview time — place_order copies from this,
     # so later menu edits never mutate a placed order.
     snapshot: dict = Field(sa_column=Column(JSONB))
@@ -140,9 +153,15 @@ class OrderConfirmation(SQLModel, table=True):
 
 class Order(SQLModel, table=True):
     id: str = Field(default_factory=lambda: __import__("uuid").uuid4().hex, primary_key=True)
-    user_id: str = Field(foreign_key="user.id", index=True)
+    user_id: str = Field(
+        sa_column=Column(String, ForeignKey("user.id", ondelete="CASCADE"), index=True)
+    )
     # Single-use guarantee: one order per confirmation, enforced by UNIQUE.
-    confirmation_id: str = Field(unique=True, foreign_key="orderconfirmation.id")
+    confirmation_id: str = Field(
+        sa_column=Column(
+            String, ForeignKey("orderconfirmation.id", ondelete="CASCADE"), unique=True
+        )
+    )
     status: str = Field(default="PLACED")       # lifecycle enum values above
     subtotal_inr: float
     total_inr: float                            # flat ₹0 delivery fee (B5)
@@ -162,6 +181,8 @@ class Order(SQLModel, table=True):
 class OrderEvent(SQLModel, table=True):
     """Simulator appends; track_order reads. Enables G3 live tracking later."""
     id: int | None = Field(default=None, primary_key=True)
-    order_id: str = Field(foreign_key="order.id", index=True)
+    order_id: str = Field(
+        sa_column=Column(String, ForeignKey("order.id", ondelete="CASCADE"), index=True)
+    )
     status: str
     occurred_at: datetime = Field(default_factory=_now)
