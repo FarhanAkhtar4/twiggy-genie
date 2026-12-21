@@ -15,6 +15,8 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     jwt_expires_min: int = 1440
     environment: str = "dev"
+    # agent → MCP loop target (this backend's own /mcp in dev)
+    mcp_base_url: str = "http://127.0.0.1:8000"
 
 
 @lru_cache

@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from app.api import auth, commerce, eval as eval_api  # noqa: A004
+from app.api import auth, chat, commerce, eval as eval_api  # noqa: A004
 
 
 def create_app() -> FastAPI:
@@ -30,10 +30,11 @@ def create_app() -> FastAPI:
         async with mcp_http.lifespan(mcp_http):
             yield
 
-    api = FastAPI(title="Twiggy Genie", version="0.3.0", lifespan=lifespan)
+    api = FastAPI(title="Twiggy Genie", version="0.4.0", lifespan=lifespan)
     api.include_router(auth.router)
     api.include_router(eval_api.router)
     api.include_router(commerce.router)
+    api.include_router(chat.router)
 
     @api.get("/healthz")
     def healthz() -> dict[str, str]:

@@ -4,13 +4,13 @@ AI food-ordering agent for the Twiggy dataset: FastAPI + PostgreSQL commerce
 backend, MCP server (Streamable HTTP, 8 tools, per-user Bearer auth), and a
 Next.js chat frontend with visible tool calls.
 
-**Status: Day 1 — scaffold + database schema.** Full setup steps, demo logins,
-feature status table, and eval results will be added as modules land.
+**Status: Day 4 — commerce API, MCP server, agent + frontend complete.**
+Eval harness and deploy notes land on Day 5.
 
 ## Layout
 
-- `backend/` — FastAPI app (`app/`), official dataset (`data/`), tests (`tests/`)
-- `frontend/` — Next.js App Router UI (Day 4)
+- `backend/` — FastAPI app (`app/`), dataset (`data/`), tests (`tests/`)
+- `frontend/` — Next.js App Router UI (SSE chat, tool-call cards, live cart)
 - `evals/` — M6 evaluation harness (Day 5)
 
 ## Local dev
@@ -19,8 +19,24 @@ feature status table, and eval results will be added as modules land.
 cp .env.example .env          # fill JWT_SECRET (and LLM key when agent lands)
 docker compose up -d          # PostgreSQL 16 on :5432
 cd backend && pip install -r requirements.txt
-python -m pytest tests -v     # schema + seed tests (21 passing)
+python -m pytest tests -v     # 77 tests: schema, seed, services, MCP, agent
+
+# backend (REST + MCP /mcp on :8000)
+cd backend
+python -m app.seed generate && python -m app.seed load
+python -m uvicorn app.main:app --port 8000
+
+# frontend (Next.js dev on :3000)
+cd ../frontend && npm install
+NEXT_PUBLIC_BACKEND_URL=http://127.0.0.1:8000 npm run dev
 ```
+
+Demo logins: `POST /api/auth/demo?index=0|1|2` — veg+peanut-allergy
+(Bengaluru), Jain (Mumbai), non-veg+shellfish-allergy (Delhi).
+
+The agent (LLM loop) is live-verified end-to-end:
+`python -m tests.run_agent_e2e` (needs the backend running on :8830 +
+the z-ai CLI; exercises the exact brief smoke test → confirm → place).
 
 ## Data
 
