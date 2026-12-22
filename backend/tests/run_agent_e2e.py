@@ -1,10 +1,12 @@
 """Agent E2E: two-turn ordering flow (smoke request → confirm → place).
 
-Runs a live uvicorn backend + the real agent loop (z-ai CLI LLM + MCP tools
-over HTTP). Verifies: task advancement (add→preview), preview summary with
-ETA, confirmation flow with place_order, and event stream shape.
+Runs a live uvicorn backend + the real agent loop (LLM via the env-
+configured OpenAI-compatible provider — set LLM_PROVIDER/LLM_API_KEY —
+plus MCP tools over HTTP). Verifies: task advancement (add→preview),
+preview summary with ETA, confirmation flow with place_order, and event
+stream shape.
 Not part of the default pytest run (live LLM; slow) — run explicitly:
-    python -m tests.run_agent_e2e
+    LLM_PROVIDER=groq LLM_API_KEY=... python -m tests.run_agent_e2e
 """
 
 import asyncio

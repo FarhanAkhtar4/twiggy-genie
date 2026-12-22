@@ -38,6 +38,10 @@ cd backend && python -m app.seed load && python -m uvicorn app.main:app --host 0
 | `JWT_ALGORITHM` | `HS256` | Optional (default). |
 | `JWT_EXPIRES_MIN` | `1440` | Optional; 24 h default. |
 | `MCP_BASE_URL` | `https://your-backend.onrender.com` | The agent loop calls this origin's `/mcp`. Set it to the backend's **public** URL in prod, otherwise the agent's MCP calls go to localhost. |
+| `LLM_PROVIDER` | `groq` | `gemini` \| `groq` \| `openrouter` \| `openai`. Any OpenAI-compatible endpoint; default `openai`. |
+| `LLM_API_KEY` | *(provider key)* | Required for the live agent chat (Gemini / Groq / OpenRouter / OpenAI key). Without it, `/api/chat` degrades gracefully to "LLM unavailable" — REST and `/mcp` still work fully. |
+| `LLM_MODEL` | *(empty)* | Empty → provider default: `gemini-2.5-flash`, `llama-3.3-70b-versatile`, `meta-llama/llama-3.3-70b-instruct`, or `gpt-4o-mini`. |
+| `LLM_BASE_URL` | *(empty)* | Empty → auto-derived from the provider; override for any custom OpenAI-compatible endpoint. |
 | `ENVIRONMENT` | `prod` | Optional label. |
 
 Note: `GET /healthz` exists for health checks; point the platform's health
@@ -71,11 +75,11 @@ monitor at it.
 ## Local verification before deploy
 
 ```bash
-python -m pytest tests -q                          # 77 tests (uses twiggy_test DB)
+python -m pytest tests -q                          # 80 tests (uses twiggy_test DB)
 python -m uvicorn app.main:app --port 8000         # REST + /mcp + agent
 # in another shell, with the server up:
 python /home/z/my-project/scripts/live_mcp_check.py   # 17 live MCP checks
-python -m tests.run_agent_e2e                      # live LLM two-turn flow
+LLM_PROVIDER=... LLM_API_KEY=... python -m tests.run_agent_e2e   # live LLM flow
 ```
 
 ## Deploy-time checklist
@@ -83,6 +87,7 @@ python -m tests.run_agent_e2e                      # live LLM two-turn flow
 - [ ] `JWT_SECRET` set to a fresh `openssl rand -hex 32` value
 - [ ] `DATABASE_URL` uses `postgresql+psycopg://` scheme and the pooled host
 - [ ] `MCP_BASE_URL` = backend public URL (agent → MCP loop target)
+- [ ] `LLM_PROVIDER` + `LLM_API_KEY` set (live agent chat; graceful without)
 - [ ] `NEXT_PUBLIC_BACKEND_URL` = backend public URL on Vercel
 - [ ] After deploy: `POST /api/eval/token` → 201 with `access_token`, then
       `POST /mcp` tools/list with the Bearer token works from an incognito

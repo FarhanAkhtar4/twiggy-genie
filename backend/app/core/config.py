@@ -18,6 +18,17 @@ class Settings(BaseSettings):
     # agent → MCP loop target (this backend's own /mcp in dev)
     mcp_base_url: str = "http://127.0.0.1:8000"
 
+    # LLM for the Genie agent — any OpenAI-compatible endpoint (httpx).
+    # provider → (default base URL, default model) resolved in core/llm.py;
+    # base URL and model are overridable for custom endpoints.
+    llm_provider: str = "openai"          # gemini | groq | openrouter | openai
+    llm_api_key: str = ""                 # required for live LLM calls
+    llm_model: str = ""                   # "" → provider default
+    llm_base_url: str = ""                # "" → provider default
+    # optional JSON object of extra headers for custom gateways, e.g.
+    # LLM_EXTRA_HEADERS='{"X-Custom-Header": "value"}'
+    llm_extra_headers: str = ""
+
 
 @lru_cache
 def get_settings() -> Settings:

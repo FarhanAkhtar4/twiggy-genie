@@ -19,7 +19,7 @@ client would.
                                               │           │
                             agent loop        │           │ MCP tools
                      (app/api/chat.py)        │           │ (app/mcp_server/)
-                     LLM via z-ai CLI         │           │
+                     LLM via HTTP API         │           │
                      TOOL_CALL protocol       │           ▼
                                               │      app/services/  ← single
                                               ▼      (diet, menu, cart,
@@ -37,7 +37,7 @@ flowchart LR
         MCP["/mcp (Streamable HTTP)<br/>8 tools · Bearer auth middleware"]
         SVC["app/services/<br/>diet · menu · cart · ETA<br/>(ALL guardrails)"]
     end
-    LLM["LLM (z-ai CLI)"]
+    LLM["LLM via OpenAI-compatible HTTP<br/>(gemini · groq · openrouter · openai)"]
     PG[("Postgres")]
 
     UI -->|"login / JWT"| REST
@@ -62,9 +62,12 @@ flowchart LR
   stateless, per-user Bearer auth enforced by a transport middleware on
   **every MCP message** (initialize / tools/list included), using the same
   JWT the REST API uses. Tool errors are structured `{"error": {code, message}}`.
-- **`app/api/chat.py`** — the Genie agent loop: LLM (z-ai CLI subprocess,
-  full-transcript prompts, tolerant `TOOL_CALL` JSON parser with retry
-  backoff), each tool executed over real MCP HTTP with the user's token.
+- **`app/api/chat.py`** — the Genie agent loop: LLM (env-configured
+  OpenAI-compatible HTTP client — `app/core/llm.py`; provider / model /
+  key / base URL from `LLM_PROVIDER` / `LLM_MODEL` / `LLM_API_KEY` /
+  `LLM_BASE_URL`; full-transcript prompts, tolerant `TOOL_CALL` JSON
+  parser, retry backoff on 429/5xx), each tool executed over real MCP HTTP
+  with the user's token.
   SSE events stream to the UI: `tool_call`, `tool_result`, `message`.
 - **Frontend** — Next.js (plain JS App Router): demo login, SSE chat,
   collapsible tool-call cards, live cart panel refreshed after cart-affecting
@@ -120,8 +123,11 @@ repeats dish names within a restaurant.
   JSON-RPC isError): keeps structured rejections parseable by both the
   agent loop and the eval harness; transport-level auth failures are
   still JSON-RPC errors.
-- **z-ai CLI subprocess for the LLM**: no provider SDK lock-in, but adds
-  ~1 s process spawn per turn and retry/backoff complexity around 429s.
+- **Plain `httpx` OpenAI-compatible LLM client** (`app/core/llm.py`): one
+  small module, no vendor SDK lock-in — works with gemini / groq /
+  openrouter / openai or any custom endpoint (`LLM_BASE_URL` + optional
+  `LLM_EXTRA_HEADERS`). Costs a hand-rolled retry/backoff layer for
+  429/5xx that a vendor SDK would provide.
 - **Stateless MCP (`stateless_http=True`)**: every request re-authenticates
   from the Bearer JWT; no sticky sessions to break horizontal scaling.
 - **Fail-closed nullability** (`contains_egg`, `jain_friendly`,
@@ -130,8 +136,9 @@ repeats dish names within a restaurant.
 
 ## Tests
 
-77 tests (pytest): schema, seed idempotency, services guardrails,
-REST API, MCP-over-HTTP (official client), agent protocol (mocked LLM).
+85 tests (pytest): schema, seed idempotency, services guardrails,
+REST API, MCP-over-HTTP (official client), agent protocol (mocked LLM),
+LLM client (provider resolution, retry semantics, response parsing).
 Plus live scripts: `tests/run_agent_e2e.py`, `evals/run.py`,
 `evals/agent_eval.py`.
 

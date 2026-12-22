@@ -1,22 +1,26 @@
 """Day 4 tests: agent protocol logic + /api/chat endpoint (mocked LLM).
 
 The live two-turn LLM E2E is tests/run_agent_e2e.py (explicit, slow, real
-z-ai CLI). Here we test the deterministic parts: tool-call parsing
-tolerance, system prompt injection defenses, SSE event shape, auth.
+LLM API). Here we test the deterministic parts: tool-call parsing
+tolerance, system prompt injection defenses, SSE event shape, auth, and
+the env-configurable LLM client (app/core/llm.py) retry semantics.
 """
 
 import asyncio
 import json
 
+import httpx
 import pytest
 
 import app.api.chat as chat_mod
+import app.core.llm as llm_mod
 from app.api.chat import (
     SYSTEM_PROMPT,
     _history_to_prompt,
     llm_complete,
     parse_tool_call,
 )
+from app.core.llm import LLMRetryable, resolve_llm
 from tests.test_services_api import make_user  # noqa: F401
 
 
@@ -58,25 +62,126 @@ def test_system_prompt_has_guardrails():
         assert phrase.lower() in SYSTEM_PROMPT.lower(), f"missing: {phrase}"
 
 
-def test_llm_complete_retries(monkeypatch):
-    """llm_complete must retry on failure and return "" after exhaustion."""
+def test_llm_complete_retries_then_gives_up(monkeypatch):
+    """llm_complete must retry transient errors and return "" after exhaustion."""
     calls = {"n": 0}
 
-    async def fake_exec(*args, **kw):
+    async def fake_chat_once(endpoint, api_key, model, system, prompt):
         calls["n"] += 1
-
-    class FakeProc:
-        async def wait(self):
-            return None
+        raise LLMRetryable("HTTP 429")
 
     async def fake_sleep(seconds):
         return None
 
-    monkeypatch.setattr(chat_mod.asyncio, "create_subprocess_exec", fake_exec)
-    monkeypatch.setattr(chat_mod.asyncio, "sleep", fake_sleep)
-    monkeypatch.setattr(chat_mod.Path, "read_text", lambda self: "not json")
-    got = asyncio.run(llm_complete("sys", "prompt", retries=2, backoff_s=0))
-    assert got == "" and calls["n"] == 2
+    monkeypatch.setattr(llm_mod, "resolve_llm",
+                        lambda: ("http://fake/v1/chat/completions",
+                                 "some-model", "test-key", "openai"))
+    monkeypatch.setattr(llm_mod, "_chat_once", fake_chat_once)
+    monkeypatch.setattr(llm_mod.asyncio, "sleep", fake_sleep)
+    got = asyncio.run(llm_complete("sys", "prompt", retries=3, backoff_s=0))
+    assert got == "" and calls["n"] == 3
+
+
+def test_llm_complete_no_retry_on_definitive_failure(monkeypatch):
+    """Non-retryable failures (e.g. HTTP 401) must not burn retries."""
+    calls = {"n": 0}
+
+    async def fake_chat_once(endpoint, api_key, model, system, prompt):
+        calls["n"] += 1
+        return ""  # definitive: _chat_once signals non-retryable with ""
+
+    monkeypatch.setattr(llm_mod, "resolve_llm",
+                        lambda: ("http://fake/v1/chat/completions",
+                                 "some-model", "test-key", "openai"))
+    monkeypatch.setattr(llm_mod, "_chat_once", fake_chat_once)
+    got = asyncio.run(llm_complete("sys", "prompt", retries=5, backoff_s=0))
+    assert got == "" and calls["n"] == 1
+
+
+def test_llm_complete_requires_api_key(monkeypatch):
+    """Without LLM_API_KEY, no HTTP call is attempted and "" is returned."""
+    monkeypatch.setattr(llm_mod, "resolve_llm",
+                        lambda: ("http://fake/v1/chat/completions",
+                                 "some-model", "", "openai"))
+
+    async def boom(*a, **kw):
+        raise AssertionError("must not call the provider without a key")
+
+    monkeypatch.setattr(llm_mod, "_chat_once", boom)
+    got = asyncio.run(llm_complete("sys", "prompt"))
+    assert got == ""
+
+
+def test_llm_complete_parses_openai_response(monkeypatch):
+    """A 200 with a standard OpenAI payload returns the assistant content."""
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {"choices": [{"message": {"content": "hello there"}}]}
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            assert url.endswith("/chat/completions")
+            assert headers["Authorization"] == "Bearer test-key"
+            return FakeResponse()
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(llm_mod, "resolve_llm",
+                        lambda: ("http://fake/v1/chat/completions",
+                                 "some-model", "test-key", "openai"))
+    got = asyncio.run(llm_complete("sys", "prompt"))
+    assert got == "hello there"
+
+
+def test_resolve_llm_provider_defaults():
+    """Each provider derives its default endpoint and model; overrides win."""
+    # default (openai)
+    endpoint, model, key, provider = resolve_llm()
+    assert provider == "openai"
+    assert endpoint == "https://api.openai.com/v1/chat/completions"
+    assert model == "gpt-4o-mini"
+    # gemini's OpenAI-compatible surface + explicit overrides
+    s = llm_mod.get_settings()
+    fields = ("llm_provider", "llm_model", "llm_base_url")
+    old = {k: getattr(s, k) for k in fields}
+    try:
+        s.llm_provider = "gemini"
+        endpoint, model, _, provider = resolve_llm()
+        assert provider == "gemini"
+        assert endpoint.endswith(
+            "generativelanguage.googleapis.com/v1beta/openai/chat/completions")
+        assert model == "gemini-2.5-flash"
+        # explicit overrides beat provider defaults
+        s.llm_base_url = "http://localhost:9999/v1"
+        s.llm_model = "custom-model"
+        endpoint, model, _, _ = resolve_llm()
+        assert endpoint == "http://localhost:9999/v1/chat/completions"
+        assert model == "custom-model"
+    finally:
+        for k, v in old.items():
+            setattr(s, k, v)
+
+
+def test_resolve_llm_rejects_unknown_provider():
+    s = llm_mod.get_settings()
+    old = s.llm_provider
+    try:
+        s.llm_provider = "not-a-provider"
+        with pytest.raises(ValueError):
+            resolve_llm()
+    finally:
+        s.llm_provider = old
 
 
 def test_chat_endpoint_requires_auth(api):
