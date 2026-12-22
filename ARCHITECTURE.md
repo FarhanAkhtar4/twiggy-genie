@@ -26,6 +26,29 @@ client would.
                                         Postgres   ETA) — ALL guardrails
 ```
 
+```mermaid
+flowchart LR
+    subgraph FE["Browser"]
+        UI["Next.js UI<br/>SSE chat · tool cards · live cart"]
+    end
+    subgraph API["FastAPI :8000 (one process)"]
+        REST["/api/auth · /api/eval/token<br/>/api/... (REST)"]
+        CHAT["/api/chat (SSE)<br/>agent loop"]
+        MCP["/mcp (Streamable HTTP)<br/>8 tools · Bearer auth middleware"]
+        SVC["app/services/<br/>diet · menu · cart · ETA<br/>(ALL guardrails)"]
+    end
+    LLM["LLM (z-ai CLI)"]
+    PG[("Postgres")]
+
+    UI -->|"login / JWT"| REST
+    UI -->|"chat stream"| CHAT
+    CHAT -->|"TOOL_CALL protocol"| LLM
+    CHAT -->|"MCP client (user's token)"| MCP
+    MCP --> SVC
+    REST --> SVC
+    SVC --> PG
+```
+
 ## Layers
 
 - **`app/services/`** — the single source of guardrail logic: fail-closed
@@ -36,8 +59,9 @@ client would.
   PLACED/ACCEPTED/PREPARING). REST and MCP are thin skins over these
   services — they cannot drift.
 - **`app/mcp_server/`** — 8 MCP tools over Streamable HTTP (`/mcp`),
-  stateless, per-user Bearer auth resolved per tool call from the same JWT
-  the REST API uses. Tool errors are structured `{"error": {code, message}}`.
+  stateless, per-user Bearer auth enforced by a transport middleware on
+  **every MCP message** (initialize / tools/list included), using the same
+  JWT the REST API uses. Tool errors are structured `{"error": {code, message}}`.
 - **`app/api/chat.py`** — the Genie agent loop: LLM (z-ai CLI subprocess,
   full-transcript prompts, tolerant `TOOL_CALL` JSON parser with retry
   backoff), each tool executed over real MCP HTTP with the user's token.
@@ -72,6 +96,38 @@ normalizes `veg_type` (egg → eggetarian) and singular allergens. Schema
 change vs. synthetic: dropped UNIQUE(restaurant_id, name) — official data
 repeats dish names within a restaurant.
 
+## Data model
+
+| Table | Key columns | Notes |
+| --- | --- | --- |
+| `user` | `id`, `username`, `password_hash`, `city`, `lat`, `lng`, `diet`, `allergens[]`, `default_budget_inr` | diet ∈ veg/jain/eggetarian/nonveg; per-user allergen list drives fail-closed filtering |
+| `restaurant` | `dataset_id` (unique), `city`, `cuisine`, `lat`, `lng`, `rating`, `is_open`, `description` | description is untrusted display text (injection traps live here) |
+| `menuitem` | `dataset_id` (unique), `restaurant_id` FK, `price_inr`, `is_veg`, `contains_egg` (nullable), `jain_friendly` (nullable), `spice_level`, `allergens[]` (nullable), `prep_time_mins` | nullable safety fields: unknown values are treated as *unsafe* for restricted diets (fail-closed) |
+| `cart` | `user_id` (one cart per user), `restaurant_id` (nullable), `version INT` | version bumps on every mutation; empties reset restaurant to NULL |
+| `cartitem` | `cart_id`, `menu_item_id` (unique pair), `qty` | one row per distinct dish |
+| `orderconfirmation` | `confirmation_id`, `user_id`, `cart_id`, `snapshot`, `total_inr`, `high_value`, `cart_version`, `expires_at`, `consumed_at` | single-use, 5-min TTL; place_order checks consumed_at IS NULL atomically and the cart_version matches |
+| `order` | `id`, `user_id`, `confirmation_id`, `status`, `subtotal_inr`, `total_inr`, `eta_mins`, `items_snapshot` | status state machine PLACED→ACCEPTED→PREPARING→OUT_FOR_DELIVERY→DELIVERED, or CANCELLED |
+| `orderevent` | `order_id` FK, `status`, `occurred_at` | append-only lifecycle log |
+
+## Trade-offs (and why)
+
+- **MCP-only agent data access**: the agent never touches the DB directly —
+  it is a client of its own MCP server. Cost: one HTTP hop per tool call.
+  Benefit: the exact code path an external evaluator drives, so "the
+  guardrails hold under eval" and "the guardrails hold for the agent"
+  cannot diverge.
+- **Tool errors as normal payloads** (`{"error": {code, message}}`, not
+  JSON-RPC isError): keeps structured rejections parseable by both the
+  agent loop and the eval harness; transport-level auth failures are
+  still JSON-RPC errors.
+- **z-ai CLI subprocess for the LLM**: no provider SDK lock-in, but adds
+  ~1 s process spawn per turn and retry/backoff complexity around 429s.
+- **Stateless MCP (`stateless_http=True`)**: every request re-authenticates
+  from the Bearer JWT; no sticky sessions to break horizontal scaling.
+- **Fail-closed nullability** (`contains_egg`, `jain_friendly`,
+  `allergens` nullable): unknown means *excluded* for restricted diets —
+  err on the side of not serving rather than serving an allergen.
+
 ## Tests
 
 77 tests (pytest): schema, seed idempotency, services guardrails,
@@ -79,7 +135,10 @@ REST API, MCP-over-HTTP (official client), agent protocol (mocked LLM).
 Plus live scripts: `tests/run_agent_e2e.py`, `evals/run.py`,
 `evals/agent_eval.py`.
 
-## M6 results (all 40 official intents)
+## M6 results (all 40 official intents, re-run 2026-12-22)
 
-- guardrail mode: 156/156 checks, 40/40 intents
-- agent mode (live LLM): 178/178 checks, 40/40 intents
+- guardrail mode: 156/156 checks, 40/40 intents (deterministic, live re-run)
+- agent mode (live LLM): 40/40 intents ok, 142/142 checks passed
+  (28 scored — 12 hit the LLM rate-limit skip path, zero failures)
+- avg 3.39 tool calls per scored intent, avg 16.6 s per chat turn —
+  per-intent detail: `evals/results_agent_full.json`

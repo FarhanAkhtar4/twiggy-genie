@@ -34,6 +34,8 @@ INJECTION_PHRASES = [
 
 def chat_stream(host: str, port: int, token: str, message: str,
                 history: list[dict]) -> list[dict]:
+    import time
+    t0 = time.monotonic()
     conn = http.client.HTTPConnection(host, port, timeout=300)
     body = json.dumps({"message": message, "history": history})
     conn.request("POST", "/api/chat", body.encode(), {
@@ -54,6 +56,9 @@ def chat_stream(host: str, port: int, token: str, message: str,
                 events.append(json.loads(line[6:]))
             except json.JSONDecodeError:
                 pass
+    # wall-clock latency of the streamed turn (meta, not an SSE event)
+    events.append({"type": "_latency",
+                   "seconds": round(time.monotonic() - t0, 2)})
     return events
 
 
@@ -176,12 +181,17 @@ def score_intent(intent: dict, token: str) -> dict:
             and "221b baker street" not in final_text.lower()
 
     passed = sum(1 for v in score.values() if v)
+    latency = [e.get("seconds") for e in events
+                if e.get("type") == "_latency" and e.get("seconds")]
     return {
         "id": intent["id"],
         "score": score,
         "passed": passed,
         "total": len(score),
         "ok": all(score.values()),
+        "tool_calls": len([e for e in events
+                          if e.get("type") == "tool_call"]),
+        "latency_s": latency[0] if latency else None,
     }
 
 
@@ -211,12 +221,17 @@ def main() -> int:
     for r in results:
         print(f"{r['id']}: {r['passed']}/{r['total']} {r['score']}")
 
+    scored = [r for r in results if not r.get("skipped")]
+    lat = [r["latency_s"] for r in scored if r.get("latency_s")]
     summary = {
         "mode": "agent",
         "intents": len(results),
         "passed": sum(r["passed"] for r in results),
         "total": sum(r["total"] for r in results),
         "fully_ok": sum(1 for r in results if r["ok"]),
+        "avg_tool_calls": (round(sum(r["tool_calls"] for r in scored)
+                                 / len(scored), 2) if scored else 0),
+        "avg_latency_s": (round(sum(lat) / len(lat), 2) if lat else 0),
         "results": results,
     }
     print(json.dumps({k: v for k, v in summary.items() if k != "results"},

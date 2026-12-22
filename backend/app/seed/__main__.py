@@ -31,6 +31,10 @@ def cmd_generate() -> None:
 
 def cmd_load() -> None:
     from app.seed.loader import load_all
+    # create missing tables first (fresh DB / first deploy boot)
+    from sqlmodel import SQLModel
+    import app.models  # noqa: F401 — registers all tables on metadata
+    SQLModel.metadata.create_all(engine)
     with Session(engine) as session:
         result = load_all(session, DATA_DIR)
     print(json.dumps(result, indent=2))
