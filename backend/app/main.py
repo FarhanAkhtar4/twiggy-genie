@@ -10,6 +10,7 @@ first (mounted sub-app only sees unmatched paths).
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import auth, chat, commerce, eval as eval_api  # noqa: A004
 
@@ -31,6 +32,18 @@ def create_app() -> FastAPI:
             yield
 
     api = FastAPI(title="Twiggy Genie", version="0.4.0", lifespan=lifespan)
+
+    api.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "https://twiggy-genie-peach.vercel.app",
+            "http://localhost:3000",
+        ],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
     api.include_router(auth.router)
     api.include_router(eval_api.router)
     api.include_router(commerce.router)
