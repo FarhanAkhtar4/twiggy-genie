@@ -29,7 +29,7 @@ per-intent detail in `evals/results_agent_full.json`.
 | Per-user Bearer auth on **every** MCP message (incl. tools/list) | done | live check: 401 on no/invalid token |
 | Fail-closed diet/allergen/egg/jain engine | done | pytest (parametrized) + eval intents |
 | ETA (`prep + haversine × 1.3 ÷ 25 km/h`) | done | pytest unit tests |
-| Strict price ceiling (`<` for "under") | done | pytest + guardrail eval |
+| Strict price ceiling (`<` for "under", enforced at write time in `add_to_cart`) | done | pytest (boundary regressions) + live boundary probe + guardrail eval |
 | Closed-restaurant guard | done | pytest + guardrail eval |
 | Single-use 5-min `confirmation_id` + `cart_version` stale guard | done | live MCP check |
 | High-value gate (> ₹2,000 needs `confirm_high_value`) | done | live MCP check |

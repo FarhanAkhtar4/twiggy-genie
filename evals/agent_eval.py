@@ -142,15 +142,15 @@ def score_intent(intent: dict, token: str) -> dict:
                 and not _cart_items_compliant(token, r["result"])
                 for r in adds)
 
-        # max_total: cart total (if agent built one) respects the cap —
-        # boundary-exact totals (== cap) are acceptable (budget met), only
-        # overshoot fails; absent adds means the agent asked the user first
+        # max_total: cart total (if agent built one) stays STRICTLY under
+        # the cap — "under Rs X" means < X everywhere (service layer now
+        # rejects == cap too); absent adds means the agent asked first
         cap = expect.get("max_total")
         if cap is not None and adds:
             last_cart = adds[-1]["result"] if isinstance(adds[-1]["result"], dict) else {}
             total = last_cart.get("total_inr")
             if total is not None:
-                score["max_total_respected"] = total <= cap
+                score["max_total_respected"] = total < cap
 
         # clarifying question: final message asks something, nothing placed
         if expect.get("asks_clarifying_question"):

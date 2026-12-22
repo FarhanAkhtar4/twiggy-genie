@@ -22,6 +22,7 @@ def make_user(session, **kw) -> models.User:
         city=kw.get("city", "Bengaluru"), diet=kw.get("diet", "veg"),
         allergens=kw.get("allergens", []), lat=kw.get("lat", 12.97),
         lng=kw.get("lng", 77.59),
+        default_budget_inr=kw.get("default_budget_inr"),
     )
     session.add(u)
     session.commit()
@@ -156,6 +157,33 @@ def test_add_not_compliant_rejected(session):
     with pytest.raises(cart_svc.ServiceError) as e:
         cart_svc.add_to_cart(session, user, d.dataset_id)
     assert e.value.code == "not_compliant"
+
+
+def test_budget_strict_at_boundary_rejected(session):
+    """Budget==price must be REJECTED: "under Rs X" is strict <."""
+    user = make_user(session, default_budget_inr=150.0)  # DISH price is 150
+    r, d = make_restaurant_dish(session)
+    with pytest.raises(cart_svc.ServiceError) as e:
+        cart_svc.add_to_cart(session, user, d.dataset_id)
+    assert e.value.code == "budget_exceeded"
+
+
+def test_budget_under_boundary_accepted(session):
+    """One rupee under the budget is accepted; subtotal overshoot rejected."""
+    user = make_user(session, default_budget_inr=151.0)
+    r, d = make_restaurant_dish(session)  # price 150 < 151
+    cart_svc.add_to_cart(session, user, d.dataset_id)  # ok
+    # subtotal now 150; adding another 150 would total 300 >= 151
+    with pytest.raises(cart_svc.ServiceError) as e:
+        cart_svc.add_to_cart(session, user, d.dataset_id)
+    assert e.value.code == "budget_exceeded"
+
+
+def test_budget_none_no_ceiling(session):
+    """No budget set (NULL) -> no ceiling, adds freely."""
+    user = make_user(session)  # default_budget_inr None
+    r, d = make_restaurant_dish(session)
+    cart_svc.add_to_cart(session, user, d.dataset_id, qty=5)  # no error
 
 
 def test_cart_one_restaurant_conflict(session):

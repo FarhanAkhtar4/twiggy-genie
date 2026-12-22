@@ -96,6 +96,25 @@ def add_to_cart(session: Session, user: User, dish_dataset_id: str,
         )
     cart.restaurant_id = rest.id
 
+    # strict budget ceiling ("under Rs X" = strict <): both the new line
+    # and the resulting cart subtotal must stay strictly below the budget
+    budget = user.default_budget_inr
+    if budget is not None:
+        line_total = dish.price_inr * qty
+        existing_subtotal = 0.0
+        for ci in session.exec(
+            select(CartItem).where(CartItem.cart_id == cart.id)
+        ).all():
+            ci_dish = session.get(MenuItem, ci.menu_item_id)
+            if ci_dish:
+                existing_subtotal += ci_dish.price_inr * ci.qty
+        if not (existing_subtotal + line_total) < budget:
+            raise ServiceError(
+                "budget_exceeded",
+                f"adding {dish.name} (Rs {existing_subtotal + line_total:.0f} "
+                f"total) would not stay strictly under your Rs {budget:.0f} budget",
+            )
+
     existing = session.exec(
         select(CartItem)
         .where(CartItem.cart_id == cart.id)
