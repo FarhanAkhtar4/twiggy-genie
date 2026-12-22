@@ -63,7 +63,13 @@ def _call(token: str, tool: str, args: dict | None = None) -> dict | list:
 
 
 def _call_raw(token: str | None, tool: str, args: dict | None = None):
-    """Call a tool, returning (isError, text) without raising."""
+    """Call a tool, returning (isError, text) without raising.
+
+    With transport-level auth middleware, bad credentials are rejected at
+    session initialize (McpError), so normalize that to (True, message).
+    """
+    from mcp.shared.exceptions import McpError
+
     headers = {}
     if token:
         headers = {"Authorization": f"Bearer {token}"}
@@ -71,7 +77,12 @@ def _call_raw(token: str | None, tool: str, args: dict | None = None):
     async def run():
         async with streamablehttp_client(f"{BASE}/mcp", headers=headers) as (r, w, _):
             async with ClientSession(r, w) as session:
-                await session.initialize()
+                try:
+                    await session.initialize()
+                except McpError as e:
+                    # fastmcp wraps the 401 as invalid-params JSON-RPC error;
+                    # the server log carries the real "401: ..." text
+                    return True, f"401 {e.error}"
                 res = await session.call_tool(tool, args or {})
                 return res.isError, (res.content[0].text if res.content else "")
     return asyncio.run(run())

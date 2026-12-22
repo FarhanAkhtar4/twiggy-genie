@@ -15,6 +15,7 @@ Design decisions:
 from __future__ import annotations
 
 from fastmcp import FastMCP
+from fastapi import HTTPException
 from sqlmodel import Session
 
 from app.api.deps import current_user
@@ -24,9 +25,54 @@ from app.services import menu as menu_svc
 from app.services.cart import ServiceError
 
 
+def _auth_context() -> tuple[User, Session]:
+    """Resolve the user from the current HTTP request (401 if not authed).
+
+    Shared by tool bodies and the transport middleware below.
+    """
+    from fastmcp.server.dependencies import get_http_request
+    from starlette.requests import Request as StarletteRequest
+
+    http_request = get_http_request()
+    assert http_request is not None, "MCP requires an HTTP request context"
+    request = http_request if isinstance(http_request, StarletteRequest) \
+        else StarletteRequest(http_request.scope)
+
+    from app.core.db import engine
+    session = Session(engine)
+    try:
+        user = current_user(request, session)  # raises 401-style HTTPException
+    except Exception:
+        session.close()
+        raise
+    return user, session
+
+
 def build_mcp() -> FastMCP:
     """Fresh FastMCP instance with all 8 commerce tools registered."""
+    from fastmcp.exceptions import ToolError
+    from fastmcp.server.middleware import Middleware, MiddlewareContext
+
+    class BearerAuthMiddleware(Middleware):
+        """401 on every MCP message without a valid Bearer JWT.
+
+        Tool bodies re-resolve the user anyway, but this also gates
+        initialize / tools/list / ping — the whole transport.
+        """
+
+        async def on_request(self, context: MiddlewareContext,
+                             call_next):
+            # auth-only probe: session is closed immediately (never leaked)
+            user, session = _auth_context()
+            session.close()
+            try:
+                return await call_next(context)
+            except HTTPException as e:
+                raise ToolError(
+                    f"HTTP {e.status_code}: {e.detail}") from e
+
     mcp = FastMCP(name="twiggy-genie")
+    mcp.add_middleware(BearerAuthMiddleware())
 
     @mcp.tool
     def search_restaurants(city: str | None = None, cuisine: str | None = None,
