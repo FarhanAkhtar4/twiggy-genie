@@ -13,6 +13,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import auth, chat, commerce, eval as eval_api  # noqa: A004
+from app.core.config import get_settings
 
 
 def create_app() -> FastAPI:
@@ -31,14 +32,13 @@ def create_app() -> FastAPI:
         async with mcp_http.lifespan(mcp_http):
             yield
 
+    settings = get_settings()
+
     api = FastAPI(title="Twiggy Genie", version="0.4.0", lifespan=lifespan)
 
     api.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "https://twiggy-genie-peach.vercel.app",
-            "http://localhost:3000",
-        ],
+        allow_origins=settings.cors_origins_list,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
