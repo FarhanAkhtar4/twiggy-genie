@@ -12,3 +12,5 @@ httpx==0.28.1
 pytest==9.0.2
 mcp==1.27.0
 fastmcp==2.14.3
+
+bcrypt==4.0.1
