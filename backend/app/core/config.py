@@ -18,6 +18,9 @@ class Settings(BaseSettings):
     # agent → MCP loop target (this backend's own /mcp in dev)
     mcp_base_url: str = "http://127.0.0.1:8000"
 
+    # comma-separated allowed CORS origins for the frontend
+    cors_origins: str = "https://twiggy-genie-peach.vercel.app,http://localhost:3000"
+
     # LLM for the Genie agent — any OpenAI-compatible endpoint (httpx).
     # provider → (default base URL, default model) resolved in core/llm.py;
     # base URL and model are overridable for custom endpoints.
@@ -28,6 +31,10 @@ class Settings(BaseSettings):
     # optional JSON object of extra headers for custom gateways, e.g.
     # LLM_EXTRA_HEADERS='{"X-Custom-Header": "value"}'
     llm_extra_headers: str = ""
+
+    @property
+    def cors_origins_list(self) -> list[str]:
+        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
 
 
 @lru_cache
