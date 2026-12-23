@@ -10,10 +10,8 @@ first (mounted sub-app only sees unmatched paths).
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import auth, chat, commerce, eval as eval_api  # noqa: A004
-from app.core.config import get_settings
 
 
 def create_app() -> FastAPI:
@@ -32,13 +30,17 @@ def create_app() -> FastAPI:
         async with mcp_http.lifespan(mcp_http):
             yield
 
-    settings = get_settings()
-
     api = FastAPI(title="Twiggy Genie", version="0.4.0", lifespan=lifespan)
 
+    # CORS FIRST: registered before any router/include and before the "/"
+    # MCP mount, so Starlette answers browser OPTIONS preflights for every
+    # /api/* route itself (the mounted sub-app never intercepts them).
+    from starlette.middleware.cors import CORSMiddleware
+
+    from app.core.config import cors_origins_list
     api.add_middleware(
         CORSMiddleware,
-        allow_origins=settings.cors_origins_list,
+        allow_origins=cors_origins_list(),
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -49,7 +51,9 @@ def create_app() -> FastAPI:
     api.include_router(commerce.router)
     api.include_router(chat.router)
 
-    @api.get("/healthz")
+    # GET + HEAD: UptimeRobot pings with HEAD (a HEAD-only ping must not
+    # 404 — a GET route alone rejects HEAD in Starlette's router).
+    @api.api_route("/healthz", methods=["GET", "HEAD"])
     def healthz() -> dict[str, str]:
         return {"status": "ok"}
 

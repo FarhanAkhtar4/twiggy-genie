@@ -25,6 +25,9 @@ export default function ChatPage() {
   const [streaming, setStreaming] = useState(false);
   /** @type {[Cart|null, any]} */
   const [cart, setCart] = useState(null);
+  const [loginBusy, setLoginBusy] = useState(false);
+  /** login/network errors surface here — never fail silently */
+  const [error, setError] = useState("");
   const bottomRef = useRef(null);
 
   const refreshCart = useCallback(async (tok) => {
@@ -52,17 +55,34 @@ export default function ChatPage() {
   }, [messages, streaming]);
 
   async function demoLogin(index) {
-    const res = await fetch(backendUrl("/api/auth/demo"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ index }),
-    });
-    if (!res.ok) return;
-    const body = await res.json();
-    setToken(body.access_token);
-    setUsername(body.username);
-    localStorage.setItem("tg_token", body.access_token);
-    refreshCart(body.access_token);
+    setError("");
+    setLoginBusy(true);
+    try {
+      const res = await fetch(backendUrl("/api/auth/demo"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ index }),
+      });
+      if (!res.ok) {
+        throw new Error(
+          `login failed (HTTP ${res.status}) — the backend may still be ` +
+          `waking up on Render; retry in ~30s`,
+        );
+      }
+      const body = await res.json();
+      if (!body.access_token) throw new Error("no token in response");
+      setToken(body.access_token);
+      setUsername(body.username);
+      localStorage.setItem("tg_token", body.access_token);
+      refreshCart(body.access_token);
+    } catch (e) {
+      setError(
+        `Could not reach the backend at ${backendUrl("")} — ` +
+        `${String(e.message || e)}`,
+      );
+    } finally {
+      setLoginBusy(false);
+    }
   }
 
   function logout() {
@@ -198,10 +218,19 @@ export default function ChatPage() {
         <div className="login-card">
           <h1>Twiggy Genie 🧞</h1>
           <p>AI food-ordering agent — safe, guardrailed, MCP-powered.</p>
+          {error && (
+            <p className="error-banner" role="alert">
+              {error}
+            </p>
+          )}
           <div className="login-buttons">
             {DEMO_LOGINS.map((d) => (
-              <button key={d.index} onClick={() => demoLogin(d.index)}>
-                {d.label}
+              <button
+                key={d.index}
+                onClick={() => demoLogin(d.index)}
+                disabled={loginBusy}
+              >
+                {loginBusy ? "Waking up server / logging in…" : d.label}
               </button>
             ))}
           </div>

@@ -199,3 +199,20 @@ button.ghost {
   }
   .bubble { max-width: 92%; }
 }
+
+/* visible login/network failures — never fail silently */
+.error-banner {
+  background: #fdecea;
+  border: 1px solid #f5c6c2;
+  color: #c0392b;
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin: 0 0 16px;
+  font-size: 14px;
+  line-height: 1.4;
+  word-break: break-word;
+}
+.login-buttons button:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}

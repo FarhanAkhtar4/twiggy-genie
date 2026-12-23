@@ -7,11 +7,26 @@ the tool layer**, not just the prompt. One FastAPI process serves the REST
 API, the MCP server (`/mcp`, Streamable HTTP), and the agent loop; a Next.js
 UI streams every tool call live.
 
-**Live app:** deploying (Render/Railway + Neon/Supabase + Vercel — see
-[DEPLOYMENT.md](DEPLOYMENT.md)) · **MCP endpoint:** `POST /mcp` ·
+**Live (production):**
+[Frontend](https://twiggy-genie-peach.vercel.app) ·
+[Backend API / MCP](https://twiggy-genie-api-9fz9.onrender.com) ·
+[Health check](https://twiggy-genie-api-9fz9.onrender.com/healthz) —
+Render (FastAPI + MCP) + Vercel (Next.js).
+
+**MCP endpoint:** `POST /mcp` ·
 [Architecture](ARCHITECTURE.md) · [Deployment](DEPLOYMENT.md) ·
 [Official dataset](backend/data/twiggy_genie_v1/) ·
 [Eval results](evals/results_agent_full.json)
+
+### Production LLM env vars (Render — never commit keys)
+
+| Variable | Value | Notes |
+| --- | --- | --- |
+| `LLM_PROVIDER` | `groq` (or `gemini`) | Low latency recommended for live chat. `groq` default model: `llama-3.3-70b-versatile`; `gemini`: `gemini-2.5-flash`. |
+| `LLM_API_KEY` | *(provider key)* | Set only in the Render dashboard env; never in the repo. |
+| `LLM_MODEL` | *(empty)* | Empty → provider default (above). |
+| `LLM_BASE_URL` | *(empty)* | Empty → auto-derived. **NVIDIA NIM:** use `LLM_PROVIDER=openai`, `LLM_BASE_URL=https://integrate.api.nvidia.com/v1`, `LLM_MODEL=nvidia/nemotron-3.5-bolt-e4b`. |
+| `MCP_BASE_URL` | *(empty)* | Empty → auto-follows Render's `$PORT` (`http://127.0.0.1:$PORT`). Set only if the agent should target a different origin. |
 
 ## How it works
 

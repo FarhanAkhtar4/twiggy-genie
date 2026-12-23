@@ -144,6 +144,90 @@ def test_llm_complete_parses_openai_response(monkeypatch):
     assert got == "hello there"
 
 
+def test_llm_error_logging_includes_status_and_body(monkeypatch, caplog):
+    """Non-200 must log the status code AND the provider error body
+    (first 500 chars) with the API key redacted — so Render logs show
+    the exact provider reason without leaking the secret."""
+
+    class FakeResponse:
+        status_code = 400
+
+        # body includes the secret itself — it must appear redacted
+        text = ('{"error": {"message": "unsupported parameter temperature"}}'
+                " key: test-key")
+
+        def json(self):
+            raise AssertionError("not called on non-200")
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            return FakeResponse()
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(llm_mod, "resolve_llm",
+                        lambda: ("http://fake/v1/chat/completions",
+                                 "some-model", "test-key", "openai"))
+    import logging
+    with caplog.at_level(logging.WARNING, logger="app.core.llm"):
+        got = asyncio.run(llm_complete("sys", "prompt"))
+    assert got == ""
+    joined = caplog.text
+    assert "HTTP 400" in joined
+    assert "unsupported parameter temperature" in joined  # provider reason
+    assert "test-key" not in joined  # secret fully redacted
+    assert "[REDACTED]" in joined
+
+
+def test_llm_timeout_is_25s():
+    """The per-request timeout must be 25 s (no indefinite SSE hang)."""
+    import inspect
+    src = inspect.getsource(llm_mod._chat_once)
+    assert "timeout=25.0" in src
+
+
+def test_llm_payload_is_minimal(monkeypatch):
+    """Payload must carry only model+messages — providers like NVIDIA NIM
+    reject unsupported parameters (temperature, top_p, …) with HTTP 400."""
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {"choices": [{"message": {"content": "ok"}}]}
+
+    seen = {}
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            seen.update(json or {})
+            return FakeResponse()
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(llm_mod, "resolve_llm",
+                        lambda: ("http://fake/v1/chat/completions",
+                                 "some-model", "test-key", "openai"))
+    asyncio.run(llm_complete("sys", "prompt"))
+    assert set(seen) == {"model", "messages"}
+
+
 def test_resolve_llm_provider_defaults():
     """Each provider derives its default endpoint and model; overrides win."""
     # default (openai)
@@ -182,6 +266,18 @@ def test_resolve_llm_rejects_unknown_provider():
             resolve_llm()
     finally:
         s.llm_provider = old
+
+
+def test_mcp_base_url_follows_port_env(monkeypatch):
+    """Render injects PORT=10000; the default MCP base URL must follow it
+    when MCP_BASE_URL is unset — otherwise the agent's /mcp self-calls
+    hang trying 127.0.0.1:8000."""
+    from app.core.config import _default_mcp_base_url
+    monkeypatch.delenv("MCP_BASE_URL", raising=False)
+    monkeypatch.setenv("PORT", "10000")
+    assert _default_mcp_base_url() == "http://127.0.0.1:10000"
+    monkeypatch.delenv("PORT", raising=False)
+    assert _default_mcp_base_url() == "http://127.0.0.1:8000"
 
 
 def test_chat_endpoint_requires_auth(api):

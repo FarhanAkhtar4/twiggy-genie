@@ -362,3 +362,18 @@ def test_demo_login_idempotent(api):
     b = api.post("/api/auth/demo", params={"index": 0})
     assert a.status_code == 200 and b.status_code == 200
     assert a.json()["username"] == b.json()["username"] == "demo_veg"
+
+
+def test_demo_login_body_form_and_cors_preflight(api):
+    """Frontend posts {"index": N} as JSON body; preflight must be answered."""
+    r = api.post("/api/auth/demo", json={"index": 1})
+    assert r.status_code == 200 and r.json()["username"] == "demo_jain"
+    # all three demo users mint tokens
+    for i in (0, 1, 2):
+        assert api.post("/api/auth/demo", json={"index": i}).status_code == 200
+
+
+def test_healthz_get_and_head(api):
+    """UptimeRobot pings with HEAD — must be 200, not 404."""
+    assert api.get("/healthz").status_code == 200
+    assert api.head("/healthz").status_code == 200

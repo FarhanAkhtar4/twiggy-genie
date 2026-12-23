@@ -80,9 +80,20 @@ DEMO_USERS = [
 ]
 
 
+class DemoIn(BaseModel):
+    index: int = 0
+
+
 @router.post("/demo", response_model=TokenOut)
-def demo_login(index: int = 0, session: Session = Depends(get_session)) -> TokenOut:
-    """Create-on-demand demo accounts (idempotent) with preset profiles."""
+def demo_login(index: int = 0, body: DemoIn | None = None,
+               session: Session = Depends(get_session)) -> TokenOut:
+    """Create-on-demand demo accounts (idempotent) with preset profiles.
+
+    Accepts the index as a query param (?index=N) OR a JSON body
+    ({"index": N}) — the frontend sends the body form.
+    """
+    if body is not None and body.index is not None:
+        index = body.index
     if not 0 <= index < len(DEMO_USERS):
         raise HTTPException(404, "no such demo user index")
     username, password, city, diet, allergens, lat, lng = DEMO_USERS[index]

@@ -23,10 +23,13 @@ Provider defaults (base URL, model):
 | openrouter  | https://openrouter.ai/api/v1                      | meta-llama/llama-3.3-70b-instruct |
 | openai      | https://api.openai.com/v1                         | gpt-4o-mini                    |
 
-Behaviour contract (identical to the old CLI client):
+Behaviour contract (identical to the old CLI client, plus diagnostics):
 - one completion given (system, prompt) → assistant text ("" on failure)
 - retry with linear backoff on 429/5xx/transport errors, exhausted → ""
-- non-retryable statuses (401/400/…) → "" immediately (no pointless retries)
+- non-retryable statuses (401/400/…) → "" immediately (no pointless retries),
+  logged WITH the provider's error body (first 500 chars, key redacted)
+- 25 s per-request timeout — a hung provider can never leave /api/chat
+  SSE pending indefinitely
 - no secret is ever logged or embedded in errors
 """
 
@@ -110,6 +113,8 @@ async def _chat_once(endpoint: str, api_key: str, model: str,
     Returns "" on a definitive failure (auth/bad request/empty content) so
     the agent loop degrades gracefully instead of crashing.
     """
+    # Deliberately minimal payload: some providers reject unknown/unsupported
+    # parameters with HTTP 400 (e.g. NVIDIA NIM rejects `temperature`).
     payload = {
         "model": model,
         "messages": [
@@ -123,17 +128,23 @@ async def _chat_once(endpoint: str, api_key: str, model: str,
         **_extra_headers(),
     }
     try:
-        async with httpx.AsyncClient(timeout=120.0) as client:
+        # 25 s per request: a hung provider must never leave /api/chat SSE
+        # pending indefinitely — timeout raises LLMRetryable → retry/"" path.
+        async with httpx.AsyncClient(timeout=25.0) as client:
             resp = await client.post(endpoint, headers=headers, json=payload)
     except httpx.HTTPError as e:  # transport-level: timeouts, DNS, resets
         raise LLMRetryable(f"transport error: {type(e).__name__}") from e
     if resp.status_code in RETRYABLE_STATUSES:
         raise LLMRetryable(f"HTTP {resp.status_code}")
     if resp.status_code != 200:
-        # 401/403/404/400…: definitive — retrying cannot help; never log
-        # the body (may echo headers/auth context), status code is enough.
-        log.warning("LLM provider returned HTTP %s (not retryable)",
-                    resp.status_code)
+        # 401/403/404/400…: definitive — retrying cannot help. Log the
+        # status AND the provider's error body (first 500 chars) with the
+        # API key redacted so Render logs show the exact provider reason.
+        body = resp.text[:500]
+        if api_key and api_key in body:
+            body = body.replace(api_key, "[REDACTED]")
+        log.warning("LLM provider returned HTTP %s (not retryable) :: %s",
+                    resp.status_code, body)
         return ""
     try:
         data = resp.json()
