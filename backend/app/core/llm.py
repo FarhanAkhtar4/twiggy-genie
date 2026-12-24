@@ -13,6 +13,10 @@ container (Render/Railway). Configuration is entirely env-driven:
 - `LLM_EXTRA_HEADERS` optional JSON object of extra headers for custom
                    gateways (e.g. `{"HTTP-Referer": "https://mysite"}`);
                    ignored unless LLM_BASE_URL is overridden.
+- `LLM_FALLBACK_PROVIDER` / `LLM_FALLBACK_API_KEY` / `LLM_FALLBACK_BASE_URL`
+                   / `LLM_FALLBACK_MODEL` — optional second provider tried
+                   once when the primary fails all attempts; same
+                   PROVIDER_DEFAULTS lookup and {model, messages} contract.
 
 Provider defaults (base URL, model):
 
@@ -23,14 +27,17 @@ Provider defaults (base URL, model):
 | openrouter  | https://openrouter.ai/api/v1                      | meta-llama/llama-3.3-70b-instruct |
 | openai      | https://api.openai.com/v1                         | gpt-4o-mini                    |
 
-Behaviour contract (identical to the old CLI client, plus diagnostics):
+Behaviour contract (fast-fail budget, never a 3-minute hang):
 - one completion given (system, prompt) → assistant text ("" on failure)
-- retry with linear backoff on 429/5xx/transport errors, exhausted → ""
+- 3 attempts total (timeout 15 s each) with short backoff (1.5 s, 3 s) —
+  worst-case primary wait ≈ 50 s, then ONE fallback-provider attempt if
+  configured (LLM_FALLBACK_*), then "" and a clean "LLM unavailable" SSE
+- retry with linear backoff on 429/5xx/transport errors
 - non-retryable statuses (401/400/…) → "" immediately (no pointless retries),
   logged WITH the provider's error body (first 500 chars, key redacted)
-- 25 s per-request timeout — a hung provider can never leave /api/chat
-  SSE pending indefinitely
 - no secret is ever logged or embedded in errors
+- llm_ping(): one "ping" completion, 10 s timeout, no retries — backs the
+  /api/health/llm diagnostic endpoint
 """
 
 from __future__ import annotations
@@ -38,6 +45,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 
 import httpx
 
@@ -106,8 +114,30 @@ def resolve_llm() -> tuple[str, str, str, str]:
     return endpoint, model, s.llm_api_key, provider
 
 
+def resolve_fallback_llm() -> tuple[str, str, str, str] | None:
+    """Resolve the fallback provider, or None when unconfigured/badly set.
+
+    Same lookup rules as the primary: LLM_FALLBACK_BASE_URL /
+    LLM_FALLBACK_MODEL override the provider's defaults.
+    """
+    s = get_settings()
+    provider = (s.llm_fallback_provider or "").strip().lower()
+    if not provider:
+        return None
+    if provider not in PROVIDER_DEFAULTS:
+        log.warning("unknown LLM_FALLBACK_PROVIDER '%s' — fallback disabled",
+                    provider)
+        return None
+    default_base, default_model = PROVIDER_DEFAULTS[provider]
+    base_url = (s.llm_fallback_base_url or default_base).rstrip("/")
+    model = s.llm_fallback_model or default_model
+    endpoint = f"{base_url}/chat/completions"
+    return endpoint, model, s.llm_fallback_api_key, provider
+
+
 async def _chat_once(endpoint: str, api_key: str, model: str,
-                     system: str, prompt: str) -> str:
+                     system: str, prompt: str,
+                     timeout_s: float = 15.0) -> str:
     """One POST /chat/completions; raises LLMRetryable on 429/5xx/transport.
 
     Returns "" on a definitive failure (auth/bad request/empty content) so
@@ -115,6 +145,7 @@ async def _chat_once(endpoint: str, api_key: str, model: str,
     """
     # Deliberately minimal payload: some providers reject unknown/unsupported
     # parameters with HTTP 400 (e.g. NVIDIA NIM rejects `temperature`).
+    # No OpenAI `tools`/`tool_choice` — tool calling is prompt-based.
     payload = {
         "model": model,
         "messages": [
@@ -128,9 +159,9 @@ async def _chat_once(endpoint: str, api_key: str, model: str,
         **_extra_headers(),
     }
     try:
-        # 25 s per request: a hung provider must never leave /api/chat SSE
-        # pending indefinitely — timeout raises LLMRetryable → retry/"" path.
-        async with httpx.AsyncClient(timeout=25.0) as client:
+        # Bounded per request: a hung provider must never leave /api/chat
+        # SSE pending indefinitely — timeout raises LLMRetryable → retry path.
+        async with httpx.AsyncClient(timeout=timeout_s) as client:
             resp = await client.post(endpoint, headers=headers, json=payload)
     except httpx.HTTPError as e:  # transport-level: timeouts, DNS, resets
         raise LLMRetryable(f"transport error: {type(e).__name__}") from e
@@ -156,15 +187,17 @@ async def _chat_once(endpoint: str, api_key: str, model: str,
 
 
 async def llm_complete(system: str, prompt: str,
-                      retries: int = 5, backoff_s: float = 8.0) -> str:
+                       retries: int = 3, backoff_s: float = 1.5) -> str:
     """One LLM completion (assistant text) via the configured provider.
 
-    Retries with linear backoff on transient errors (429/5xx/transport) —
-    provider APIs rate-limit under the eval harness load. Returns "" when
-    the key is missing, the failure is definitive, or retries are exhausted;
-    the agent loop then yields a clean "LLM unavailable" SSE event.
+    Fast-fail budget: 3 attempts (15 s timeout each) with short backoff
+    (1.5 s, 3 s) — worst case ≈ 50 s on the primary. If the primary fails
+    all attempts AND a fallback provider is configured, one fallback
+    attempt is made. Returns "" when the key is missing, both providers
+    fail, or the failure is definitive; the agent loop then yields a clean
+    "LLM unavailable" SSE event.
     """
-    endpoint, model, api_key, _provider = resolve_llm()
+    endpoint, model, api_key, provider = resolve_llm()
     if not api_key:
         log.warning("LLM_API_KEY not set — live LLM disabled")
         return ""
@@ -175,20 +208,77 @@ async def llm_complete(system: str, prompt: str,
             if content:
                 return content
             # definitive failure (non-retryable status / bad payload) → bail
-            return ""
+            # straight to the fallback provider rather than pointlessly
+            # re-sending the same rejected request
+            break
         except LLMRetryable as e:
-            log.info("LLM attempt %d/%d failed (%s)",
-                     attempt + 1, retries, e)
+            log.info("LLM attempt %d/%d with %s failed (%s)",
+                     attempt + 1, retries, provider, e)
         except Exception:  # never let the model provider crash the agent
             log.exception("unexpected LLM client error")
-            return ""
+            break
         if attempt < retries - 1:
             await asyncio.sleep(backoff_s * (attempt + 1))
+
+    # optional fallback provider: one clean attempt with the same contract
+    fb = resolve_fallback_llm()
+    if fb is None:
+        return ""
+    fb_endpoint, fb_model, fb_key, fb_provider = fb
+    if not fb_key:
+        log.warning("LLM_FALLBACK_PROVIDER set but LLM_FALLBACK_API_KEY "
+                    "missing — fallback disabled")
+        return ""
+    log.info("primary LLM (%s) failed — trying fallback %s once",
+             provider, fb_provider)
+    try:
+        content = await _chat_once(fb_endpoint, fb_key, fb_model,
+                                   system, prompt)
+        if content:
+            return content
+        return ""
+    except LLMRetryable as e:
+        log.info("LLM fallback (%s) failed (%s)", fb_provider, e)
+    except Exception:  # never let the model provider crash the agent
+        log.exception("unexpected LLM fallback client error")
     return ""
+
+
+async def llm_ping() -> dict:
+    """Diagnostic ping (backs /api/health/llm): one minimal "ping" completion,
+    10 s timeout, no retries, no fallback.
+
+    Returns {"ok": True, "provider", "model", "latency_ms"} on success or
+    {"ok": False, "provider", "model", "error"} with a REDACTED summary —
+    never the API key.
+    """
+    started = time.monotonic()
+    endpoint, model, api_key, provider = resolve_llm()
+    if not api_key:
+        return {"ok": False, "provider": provider, "model": model,
+                "error": "LLM_API_KEY not set"}
+    try:
+        content = await _chat_once(endpoint, api_key, model,
+                                   "Reply with the single word: pong.",
+                                   "ping", timeout_s=10.0)
+    except LLMRetryable as e:
+        return {"ok": False, "provider": provider, "model": model,
+                "error": str(e)}
+    except Exception as e:  # defensive: never crash the health endpoint
+        return {"ok": False, "provider": provider, "model": model,
+                "error": f"client error: {type(e).__name__}"}
+    latency_ms = round((time.monotonic() - started) * 1000)
+    if not content:
+        return {"ok": False, "provider": provider, "model": model,
+                "error": "provider returned no content (see server logs)"}
+    return {"ok": True, "provider": provider, "model": model,
+            "latency_ms": latency_ms}
 
 
 def llm_status() -> dict:
     """Introspection helper (used by tests/README verification)."""
     endpoint, model, key, provider = resolve_llm()
+    fb = resolve_fallback_llm()
     return {"provider": provider, "model": model, "endpoint": endpoint,
-            "configured": bool(key)}
+            "configured": bool(key),
+            "fallback": (fb[3] if fb else None) or None}

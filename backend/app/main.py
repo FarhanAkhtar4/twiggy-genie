@@ -57,6 +57,20 @@ def create_app() -> FastAPI:
     def healthz() -> dict[str, str]:
         return {"status": "ok"}
 
+    # LLM provider diagnostic: one "ping" completion, 10 s timeout, no
+    # retries — verify the live Render LLM config in ~1 request instead of
+    # waiting on a full SSE chat stream. Never exposes the API key.
+    from fastapi import Response
+
+    from app.core import llm as llm_module
+    @api.get("/api/health/llm")
+    async def health_llm(response: Response) -> dict:
+        # module attribute lookup keeps the route monkeypatchable in tests
+        result = await llm_module.llm_ping()
+        if not result.get("ok"):
+            response.status_code = 503
+        return result
+
     # MCP Streamable HTTP: internal route "/mcp" surfaces at "/mcp"
     api.mount("/", mcp_http)
     return api

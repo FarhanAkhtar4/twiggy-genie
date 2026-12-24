@@ -54,6 +54,14 @@ class Settings(BaseSettings):
     # LLM_EXTRA_HEADERS='{"X-Custom-Header": "value"}'
     llm_extra_headers: str = ""
 
+    # Optional fallback provider tried ONCE when the primary fails all its
+    # attempts (timeout/429/5xx/non-200); same PROVIDER_DEFAULTS lookup
+    # and {model, messages} contract. Unset → no fallback.
+    llm_fallback_provider: str = ""      # gemini | groq | openrouter | openai
+    llm_fallback_api_key: str = ""
+    llm_fallback_base_url: str = ""       # "" → provider default
+    llm_fallback_model: str = ""          # "" → provider default
+
 
 @lru_cache
 def get_settings() -> Settings:

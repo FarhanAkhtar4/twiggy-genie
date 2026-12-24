@@ -26,7 +26,18 @@ Render (FastAPI + MCP) + Vercel (Next.js).
 | `LLM_API_KEY` | *(provider key)* | Set only in the Render dashboard env; never in the repo. |
 | `LLM_MODEL` | *(empty)* | Empty → provider default (above). |
 | `LLM_BASE_URL` | *(empty)* | Empty → auto-derived. **NVIDIA NIM:** use `LLM_PROVIDER=openai`, `LLM_BASE_URL=https://integrate.api.nvidia.com/v1`, `LLM_MODEL=nvidia/nemotron-3.5-bolt-e4b`. |
+| `LLM_FALLBACK_PROVIDER` | *(empty)* | Optional second provider tried **once** when the primary fails all attempts (timeout/429/5xx/non-200). e.g. set `LLM_PROVIDER=groq` + `LLM_FALLBACK_PROVIDER=gemini` (with `LLM_FALLBACK_API_KEY`) so a dead primary can't take chat down. |
+| `LLM_FALLBACK_API_KEY` | *(provider key)* | Required if a fallback provider is set, otherwise the fallback is skipped. |
+| `LLM_FALLBACK_BASE_URL` / `LLM_FALLBACK_MODEL` | *(empty)* | Empty → the fallback provider's defaults. |
 | `MCP_BASE_URL` | *(empty)* | Empty → auto-follows Render's `$PORT` (`http://127.0.0.1:$PORT`). Set only if the agent should target a different origin. |
+
+**LLM diagnostic:** `GET /api/health/llm` sends one 10 s `"ping"` completion and returns
+`{"ok": true, "provider", "model", "latency_ms"}` or **503** with a redacted error —
+verify the live Render LLM config in one curl instead of waiting on a full SSE stream.
+
+**Fast-fail budget:** the agent tries the primary 3× (15 s timeout each, 1.5 s/3 s
+backoff ≈ 50 s worst case) and the fallback once (≈ 15 s) — never a 3-minute hang;
+total failure ends in a clean `LLM unavailable; try again` SSE event.
 
 ## How it works
 

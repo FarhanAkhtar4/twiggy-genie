@@ -187,11 +187,20 @@ def test_llm_error_logging_includes_status_and_body(monkeypatch, caplog):
     assert "[REDACTED]" in joined
 
 
-def test_llm_timeout_is_25s():
-    """The per-request timeout must be 25 s (no indefinite SSE hang)."""
+def test_llm_timeout_is_bounded():
+    """The per-request timeout must be 15 s (no indefinite SSE hang) and
+    overridable per call (llm_ping uses 10 s)."""
     import inspect
     src = inspect.getsource(llm_mod._chat_once)
-    assert "timeout=25.0" in src
+    assert "timeout_s: float = 15.0" in src
+
+
+def test_llm_retry_budget_is_fast_fail():
+    """Default budget: 3 attempts with 1.5 s base backoff — worst-case
+    primary wait ≈ 45 s + 4.5 s backoff ≈ 50 s, never 3.5 minutes."""
+    import inspect
+    src = inspect.getsource(llm_mod.llm_complete)
+    assert "retries: int = 3, backoff_s: float = 1.5" in src
 
 
 def test_llm_payload_is_minimal(monkeypatch):
@@ -226,6 +235,217 @@ def test_llm_payload_is_minimal(monkeypatch):
                                  "some-model", "test-key", "openai"))
     asyncio.run(llm_complete("sys", "prompt"))
     assert set(seen) == {"model", "messages"}
+
+
+def _no_fallback():
+    return None
+
+
+def test_llm_fallback_used_when_primary_fails(monkeypatch):
+    """Primary exhausts its attempts → ONE fallback attempt with the same
+    {model, messages} contract; its answer wins."""
+    calls = {"primary": 0, "fallback": 0}
+    seen_payload = {}
+
+    async def primary_chat(endpoint, api_key, model, system, prompt, **kw):
+        calls["primary"] += 1
+        raise LLMRetryable("HTTP 429")
+
+    async def fallback_chat(endpoint, api_key, model, system, prompt, **kw):
+        calls["fallback"] += 1
+        return "fallback answer"
+
+    async def fake_sleep(seconds):
+        return None
+
+    orig_chat = llm_mod._chat_once
+
+    async def routing_chat(endpoint, api_key, model, system, prompt, **kw):
+        if endpoint == "http://primary/v1/chat/completions":
+            return await primary_chat(endpoint, api_key, model, system,
+                                      prompt, **kw)
+        seen_payload.update({"model": model, "system": system,
+                             "prompt": prompt})
+        return await fallback_chat(endpoint, api_key, model, system,
+                                   prompt, **kw)
+
+    monkeypatch.setattr(llm_mod, "resolve_llm",
+                        lambda: ("http://primary/v1/chat/completions",
+                                 "primary-model", "primary-key", "openai"))
+    monkeypatch.setattr(llm_mod, "resolve_fallback_llm",
+                        lambda: ("http://fallback/v1/chat/completions",
+                                 "fb-model", "fb-key", "groq"))
+    monkeypatch.setattr(llm_mod, "_chat_once", routing_chat)
+    monkeypatch.setattr(llm_mod.asyncio, "sleep", fake_sleep)
+    got = asyncio.run(llm_complete("sys", "prompt", retries=3, backoff_s=0))
+    assert got == "fallback answer"
+    assert calls["primary"] == 3      # exactly 3 primary attempts
+    assert calls["fallback"] == 1      # exactly one fallback attempt
+    # same prompt-based contract passed through to the fallback
+    assert seen_payload["model"] == "fb-model"
+    assert seen_payload["system"] == "sys" and seen_payload["prompt"] == "prompt"
+
+
+def test_llm_fallback_skipped_when_unconfigured(monkeypatch):
+    """No LLM_FALLBACK_* env → primary exhaustion returns "" (no extra call)."""
+    calls = {"n": 0}
+
+    async def fake_chat_once(endpoint, api_key, model, system, prompt, **kw):
+        calls["n"] += 1
+        raise LLMRetryable("HTTP 503")
+
+    async def fake_sleep(seconds):
+        return None
+
+    monkeypatch.setattr(llm_mod, "resolve_llm",
+                        lambda: ("http://fake/v1/chat/completions",
+                                 "some-model", "test-key", "openai"))
+    monkeypatch.setattr(llm_mod, "resolve_fallback_llm", _no_fallback)
+    monkeypatch.setattr(llm_mod, "_chat_once", fake_chat_once)
+    monkeypatch.setattr(llm_mod.asyncio, "sleep", fake_sleep)
+    got = asyncio.run(llm_complete("sys", "prompt", retries=3, backoff_s=0))
+    assert got == "" and calls["n"] == 3
+
+
+def test_llm_fallback_disabled_without_key(monkeypatch):
+    """Fallback provider set but key missing → no fallback call, ""."""
+    calls = {"n": 0}
+
+    async def fake_chat_once(endpoint, api_key, model, system, prompt, **kw):
+        calls["n"] += 1
+        raise LLMRetryable("HTTP 429")
+
+    async def fake_sleep(seconds):
+        return None
+
+    monkeypatch.setattr(llm_mod, "resolve_llm",
+                        lambda: ("http://fake/v1/chat/completions",
+                                 "some-model", "test-key", "openai"))
+    monkeypatch.setattr(llm_mod, "resolve_fallback_llm",
+                        lambda: ("http://fb/v1/chat/completions",
+                                 "fb-model", "", "groq"))  # key empty
+    monkeypatch.setattr(llm_mod, "_chat_once", fake_chat_once)
+    monkeypatch.setattr(llm_mod.asyncio, "sleep", fake_sleep)
+    got = asyncio.run(llm_complete("sys", "prompt", retries=3, backoff_s=0))
+    assert got == "" and calls["n"] == 3   # only primary attempts
+
+
+def test_llm_fallback_also_fails_returns_empty(monkeypatch):
+    """Both providers down → "" (agent loop then emits LLM unavailable)."""
+    async def fake_chat_once(endpoint, api_key, model, system, prompt, **kw):
+        raise LLMRetryable("HTTP 503")
+
+    async def fake_sleep(seconds):
+        return None
+
+    monkeypatch.setattr(llm_mod, "resolve_llm",
+                        lambda: ("http://fake/v1/chat/completions",
+                                 "some-model", "test-key", "openai"))
+    monkeypatch.setattr(llm_mod, "resolve_fallback_llm",
+                        lambda: ("http://fb/v1/chat/completions",
+                                 "fb-model", "fb-key", "groq"))
+    monkeypatch.setattr(llm_mod, "_chat_once", fake_chat_once)
+    monkeypatch.setattr(llm_mod.asyncio, "sleep", fake_sleep)
+    got = asyncio.run(llm_complete("sys", "prompt", retries=3, backoff_s=0))
+    assert got == ""
+
+
+def test_resolve_fallback_llm_from_settings(monkeypatch):
+    """resolve_fallback_llm honours provider defaults + per-field overrides,
+    and is None when unconfigured or unknown."""
+    s = llm_mod.get_settings()
+    fields = ("llm_fallback_provider", "llm_fallback_api_key",
+              "llm_fallback_base_url", "llm_fallback_model")
+    old = {k: getattr(s, k) for k in fields}
+    try:
+        assert llm_mod.resolve_fallback_llm() is None  # unconfigured
+        s.llm_fallback_provider = "groq"
+        s.llm_fallback_api_key = "fb-key"
+        endpoint, model, key, provider = llm_mod.resolve_fallback_llm()
+        assert provider == "groq" and key == "fb-key"
+        assert endpoint == "https://api.groq.com/openai/v1/chat/completions"
+        assert model == "llama-3.3-70b-versatile"  # provider default
+        # overrides win
+        s.llm_fallback_base_url = "http://fb-gw/v1"
+        s.llm_fallback_model = "custom-fb"
+        endpoint, model, _, _ = llm_mod.resolve_fallback_llm()
+        assert endpoint == "http://fb-gw/v1/chat/completions"
+        assert model == "custom-fb"
+        # unknown provider → None (not an exception)
+        s.llm_fallback_provider = "not-a-provider"
+        assert llm_mod.resolve_fallback_llm() is None
+    finally:
+        for k, v in old.items():
+            setattr(s, k, v)
+
+
+def test_llm_ping_ok(monkeypatch):
+    """llm_ping: one 10 s call, no retries — success shape with latency."""
+
+    async def fake_chat_once(endpoint, api_key, model, system, prompt,
+                             timeout_s=None):
+        assert timeout_s == 10.0
+        assert prompt == "ping"
+        return "pong"
+
+    monkeypatch.setattr(llm_mod, "resolve_llm",
+                        lambda: ("http://fake/v1/chat/completions",
+                                 "some-model", "test-key", "openai"))
+    monkeypatch.setattr(llm_mod, "_chat_once", fake_chat_once)
+    res = asyncio.run(llm_mod.llm_ping())
+    assert res["ok"] is True
+    assert res["provider"] == "openai" and res["model"] == "some-model"
+    assert isinstance(res["latency_ms"], int)
+
+
+def test_llm_ping_failure_reports_redacted_error(monkeypatch):
+    """llm_ping failure shape: ok False + error summary, no API key."""
+
+    async def fake_chat_once(endpoint, api_key, model, system, prompt,
+                             timeout_s=None):
+        raise LLMRetryable("transport error: ReadTimeout")
+
+    monkeypatch.setattr(llm_mod, "resolve_llm",
+                        lambda: ("http://fake/v1/chat/completions",
+                                 "some-model", "test-key", "openai"))
+    monkeypatch.setattr(llm_mod, "_chat_once", fake_chat_once)
+    res = asyncio.run(llm_mod.llm_ping())
+    assert res["ok"] is False
+    assert "ReadTimeout" in res["error"]
+    assert "test-key" not in str(res)
+
+
+def test_llm_ping_no_key(monkeypatch):
+    monkeypatch.setattr(llm_mod, "resolve_llm",
+                        lambda: ("http://fake/v1/chat/completions",
+                                 "some-model", "", "openai"))
+    res = asyncio.run(llm_mod.llm_ping())
+    assert res["ok"] is False and "LLM_API_KEY" in res["error"]
+
+
+def test_health_llm_endpoint_503_on_failure(api, monkeypatch):
+    """/api/health/llm: 503 + diagnostic body when provider down, 200 + ok
+    shape when it answers — no key ever in the response."""
+
+    async def ok_ping():
+        return {"ok": True, "provider": "openai", "model": "m",
+                "latency_ms": 123}
+
+    async def bad_ping():
+        return {"ok": False, "provider": "openai", "model": "m",
+                "error": "transport error: ReadTimeout"}
+
+    from app.core import llm as llm_live
+    monkeypatch.setattr(llm_live, "llm_ping", ok_ping)
+    r = api.get("/api/health/llm")
+    assert r.status_code == 200 and r.json()["ok"] is True
+    assert "latency_ms" in r.json() and "error" not in r.json()
+
+    monkeypatch.setattr(llm_live, "llm_ping", bad_ping)
+    r = api.get("/api/health/llm")
+    assert r.status_code == 503 and r.json()["ok"] is False
+    assert "ReadTimeout" in r.json()["error"]
+    assert "key" not in r.json().get("error", "").lower()
 
 
 def test_resolve_llm_provider_defaults():
